@@ -1,22 +1,27 @@
-# Claude Usage Widget
+# Claude & Codex Usage Widget
 
 > **Unofficial community project.** Not affiliated with, endorsed by, or
-> sponsored by Anthropic. "Claude" is a trademark of Anthropic. This tool only
-> reads the OAuth login that Claude Code already stores on your own machine and
-> calls the same usage endpoint Claude Code uses — it stores no secrets of its
-> own.
+> sponsored by Anthropic or OpenAI. "Claude" is a trademark of Anthropic.
+> This tool uses your existing Claude Code and Codex logins and stores no
+> secrets of its own.
 
 A small always-on-top floating desktop widget for **Windows, macOS, and Linux**
-that shows your **live claude.ai / Claude subscription usage** — the same
-"Plan usage limits" panel you see inside the app:
+that shows your **live Claude and Codex subscription usage**, with Codex
+directly below Claude:
 
 - **Current session** (the rolling 5-hour window) — % used + reset countdown.
 - **Weekly limits** — "All models", plus any model-scoped limit (e.g. Fable),
   each with % used and reset time.
+- **Codex limits** — session and weekly usage, plus any additional quota
+  buckets returned by Codex, with % used and reset countdowns.
+- Both providers refresh independently. If a refresh fails, the last successful
+  values remain visible with an error and the time those values were fetched.
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Claude Usage Widget: session, weekly, and Fable usage bars with reset countdowns" width="320">
+  <img src="docs/screenshot.png" alt="Claude and Codex usage sections with percentages and reset countdowns (example data)" width="320">
 </p>
+
+The screenshot uses example data.
 
 The numbers are **real**. They come from the authenticated usage endpoint that
 Claude Code itself calls:
@@ -25,7 +30,7 @@ Claude Code itself calls:
 GET https://api.anthropic.com/api/oauth/usage
 ```
 
-## How the auth works (and why there's nothing to paste)
+## Claude authentication
 
 There is no public *API key* for subscription usage — it lives behind the
 OAuth login used by the Claude app / Claude Code. This widget piggybacks on the
@@ -52,6 +57,25 @@ the widget will recover on its next refresh.
 > **Requirement:** you must be logged in to Claude Code on this machine
 > (`claude` CLI, run at least once). No login file → no data.
 
+## Codex authentication
+
+Install Codex and sign in with your **ChatGPT account** (for the CLI, run
+`codex login`). The widget auto-detects `codex` on PATH, common installation
+locations, or the executable bundled with the official VS Code extension.
+If needed, set the full path to the Codex executable in **Settings**. This
+field is an executable path, not a command with arguments.
+
+The widget uses the documented
+[`account/rateLimits/read` app-server method](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt).
+Codex handles its own credential storage and authentication, including your
+configured `CODEX_HOME`. Each refresh starts a short-lived local app server,
+reads limits, and stops it. It does not start a conversation or send a prompt.
+No API key or access token needs to be pasted into the widget.
+
+Subscription limits require a ChatGPT login; an API-key-only login cannot
+provide these numbers. If a provider isn't installed or signed in, its section
+shows setup guidance and the other provider continues working.
+
 ## Download
 
 Prebuilt standalone apps for each OS are attached to every
@@ -74,12 +98,18 @@ Prefer to run from source? See **Setup** below.
    python main.py        # or python3 main.py on macOS/Linux
    ```
 3. Drag the widget anywhere. Right-click (or use the tray icon) for the menu:
-   **Refresh now**, **Settings**, **Show last API response**, **Quit**.
+   **Refresh now**, **Reset widget position**, **Settings**, **Show last API response**, **Quit**.
+
+If the tray icon is present but the widget is missing, choose **Reset widget
+position** to bring it onto your primary screen. Saved positions are also
+checked automatically when the widget opens or your monitor layout changes,
+so disconnecting a monitor won't leave it off-screen.
 
 Settings lets you change the refresh interval (default 60s), point at a custom
-credentials path, and toggle **Start at login**.
+Claude credentials path or Codex executable, and toggle **Start at login**.
 
-Config lives at `%APPDATA%\ClaudeUsageWidget\` (Windows),
+The existing app filename and config directory are retained so upgrades keep
+your settings. Config lives at `%APPDATA%\ClaudeUsageWidget\` (Windows),
 `~/Library/Application Support/ClaudeUsageWidget/` (macOS), or
 `~/.config/ClaudeUsageWidget/` (Linux).
 
@@ -99,7 +129,7 @@ Tick **Start at login** in Settings to have it launch automatically. This adds
 a single, easily-removed entry per platform — a registry Run key (Windows), a
 LaunchAgent plist in `~/Library/LaunchAgents/` (macOS), or an XDG
 `~/.config/autostart/*.desktop` file (Linux). The machine it runs on still
-needs a logged-in Claude Code for the token.
+needs the corresponding provider installed and signed in.
 
 > **Linux note:** the widget uses a system-tray icon. Most desktops show it out
 > of the box; some GNOME setups need a "tray icon" / "AppIndicator" extension
@@ -111,14 +141,17 @@ needs a logged-in Claude Code for the token.
 - Usage can lag slightly behind real-time; the session/weekly percentages and
   reset times mirror what the app shows.
 - Bar colour follows the severity the API reports: blue = comfortable,
-  amber = getting close, red = nearly exhausted.
+  amber = getting close, red = nearly exhausted. Codex colours use usage
+  thresholds of 75% (amber) and 90% (red).
 - Use **Show last API response...** in the menu to see the raw JSON and
   sanity-check anything.
 
 ## Files
 
-- `main.py` — the whole app (single-file PySide6 GUI + background thread that
-  polls the OAuth usage endpoint).
+- `main.py` — PySide6 GUI and independent background refreshes for each provider.
+- `codex_usage.py` — Codex executable discovery, app-server client, and quota parsing.
+- `tests/test_codex_usage.py` — parser, protocol, timeout, and widget regression
+  checks. Run with `python -m unittest discover -s tests -v`.
 - `requirements.txt` — Python deps (PySide6, requests).
 - `build.bat` (Windows) / `build.sh` (macOS + Linux) / `ClaudeUsageWidget.spec`
   — PyInstaller packaging.
@@ -133,4 +166,4 @@ dollar-cost view were removed in favour of the real thing.
 ## License
 
 [MIT](LICENSE) © PJM Development. Unofficial community project; not affiliated
-with Anthropic.
+with Anthropic or OpenAI.

@@ -1,5 +1,5 @@
 """
-Claude Usage Widget
+Claude & Codex Usage Widget
 --------------------
 A small always-on-top floating desktop widget (Windows, macOS, Linux) that
 shows your live claude.ai / Claude Code subscription usage — the same
@@ -10,6 +10,10 @@ shows your live claude.ai / Claude Code subscription usage — the same
     Max 5x / Max 20x plans)
   * Usage credits (Pro plans bill Fable against a credit balance rather than
     a model-scoped weekly limit)
+
+Codex subscription limits appear below Claude, using the local Codex app
+server's account/rateLimits/read method and its existing ChatGPT login.
+See codex_usage.py. Each provider refreshes independently.
 
 The data comes from the authenticated OAuth usage endpoint that Claude Code
 itself uses:
@@ -41,7 +45,8 @@ import subprocess
 from datetime import datetime, timezone
 
 import requests
-from PySide6.QtCore import Qt, QTimer, Signal, QObject
+from codex_usage import CodexUsageError, read_codex_usage, parse_codex_limits
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QPoint
 from PySide6.QtGui import QPainter, QColor, QFont, QAction, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QVBoxLayout, QHBoxLayout, QMenu,
@@ -103,6 +108,7 @@ DEFAULT_CONFIG = {
     "pos_x": 60,
     "pos_y": 60,
     "credentials_path": DEFAULT_CREDENTIALS_PATH,
+    "codex_executable": "",
     "start_at_login": False,
 }
 
@@ -534,6 +540,29 @@ class UsageFetcher(QObject):
 # A small custom progress bar (rounded, coloured by severity)
 # --------------------------------------------------------------------------
 
+class CodexUsageFetcher(QObject):
+    finished = Signal(dict)
+
+    def __init__(self, executable=""):
+        super().__init__()
+        self.executable = executable
+
+    def run(self):
+        result = {"ok": False, "error": "", "limits": [], "plan": "", "raw": ""}
+        try:
+            data = read_codex_usage(self.executable)
+            result["raw"] = json.dumps(data, indent=2)[:8000]
+            result["limits"], result["plan"] = parse_codex_limits(data)
+            result["ok"] = True
+            if not result["limits"]:
+                result["error"] = "No subscription limits reported — use a ChatGPT login in Codex"
+        except CodexUsageError as error:
+            result["error"] = str(error)
+        except Exception:
+            result["error"] = "Couldn't read Codex usage — update Codex and retry"
+        self.finished.emit(result)
+
+
 class UsageBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -581,6 +610,8 @@ class UsageRow(QWidget):
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         self.title = QLabel("—")
+        self.title.setTextFormat(Qt.PlainText)
+        self.title.setWordWrap(True)
         self.title.setStyleSheet("color: #E8E6E1; font-size: 12px; font-weight: 600;")
         self.pct = QLabel("")
         self.pct.setStyleSheet("color: #C9C6C0; font-size: 12px;")
@@ -633,10 +664,88 @@ class UsageRow(QWidget):
 # Settings dialog
 # --------------------------------------------------------------------------
 
+class UsageSection(QWidget):
+    """One provider's display, refresh state, and rate-limit cooldown."""
+
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        self.fetching = False
+        self.cooldown_until = 0.0
+        self.last_raw = ""
+        self.last_limits = []
+        self.rows = []
+        self.last_updated = ""
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        header = QHBoxLayout()
+        title_label = QLabel(title)
+        title_label.setStyleSheet("color: #E8E6E1; font-weight: 700; font-size: 13px;")
+        self.plan_label = QLabel("")
+        self.plan_label.setTextFormat(Qt.PlainText)
+        self.plan_label.setStyleSheet("color: #8A8782; font-size: 11px;")
+        header.addWidget(title_label)
+        header.addStretch(1)
+        header.addWidget(self.plan_label)
+        layout.addLayout(header)
+        self.rows_box = QVBoxLayout()
+        self.rows_box.setSpacing(12)
+        layout.addLayout(self.rows_box)
+        self.status_label = QLabel("Loading…")
+        self.status_label.setTextFormat(Qt.PlainText)
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("color: #8A8782; font-size: 10px;")
+        layout.addWidget(self.status_label)
+
+    def fetch(self, fetcher):
+        if self.fetching:
+            return
+        remaining = self.cooldown_until - time.monotonic()
+        if remaining > 0:
+            self.status_label.setText(f"Rate limited — waiting {int(remaining) + 1}s")
+            return
+        self.fetching = True
+        self.status_label.setText("Refreshing…")
+        fetcher.finished.connect(self.on_result)
+        self._fetcher_ref = fetcher
+        threading.Thread(target=fetcher.run, daemon=True).start()
+
+    def on_result(self, result):
+        self.fetching = False
+        self.last_raw = result.get("raw") or self.last_raw
+        if result["ok"]:
+            self.cooldown_until = 0.0
+            self.last_limits = result.get("limits", [])
+            self.plan_label.setText(result.get("plan", ""))
+            while len(self.rows) < len(self.last_limits):
+                row = UsageRow()
+                self.rows.append(row)
+                self.rows_box.addWidget(row)
+            for i, row in enumerate(self.rows):
+                row.setVisible(i < len(self.last_limits))
+                if i < len(self.last_limits):
+                    row.update_from(self.last_limits[i])
+            self.last_updated = datetime.now().strftime("%H:%M:%S")
+            self.status_label.setText(result.get("error") or f"Updated {self.last_updated}")
+        else:
+            error = result.get("error", "Unknown error")
+            if self.last_updated:
+                error += f"\nShowing data from {self.last_updated}"
+            self.status_label.setText(error)
+            if result.get("retry_after"):
+                self.cooldown_until = time.monotonic() + result["retry_after"]
+        # Let Qt process visibility/word-wrap changes before shrinking/growing.
+        QTimer.singleShot(0, self.window().adjustSize)
+
+    def retick(self):
+        for widget, row in zip(self.rows, self.last_limits):
+            widget.reset.setText(UsageRow._reset_text(row.get("resets_at")))
+
+
 class SettingsDialog(QDialog):
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Claude Usage Widget – Settings")
+        self.setWindowTitle("Claude & Codex Usage Widget – Settings")
         self.cfg = cfg
         self.setMinimumWidth(420)
 
@@ -658,6 +767,16 @@ class SettingsDialog(QDialog):
         note.setStyleSheet("color: #888; font-size: 11px;")
         layout.addRow(note)
 
+        self.codex_edit = QLineEdit(cfg.get("codex_executable", ""))
+        self.codex_edit.setPlaceholderText("Auto-detect Codex")
+        layout.addRow("Codex executable:", self.codex_edit)
+        codex_note = QLabel(
+            "Uses your existing ChatGPT login in Codex.\n"
+            "Leave blank to auto-detect, or enter the path to Codex."
+        )
+        codex_note.setStyleSheet("color: #888; font-size: 11px;")
+        layout.addRow(codex_note)
+
         self.startup_check = QCheckBox("Start at login")
         self.startup_check.setChecked(cfg.get("start_at_login", False))
         layout.addRow(self.startup_check)
@@ -674,6 +793,7 @@ class SettingsDialog(QDialog):
     def apply_to_config(self):
         self.cfg["refresh_seconds"] = self.refresh_spin.value()
         self.cfg["credentials_path"] = self.creds_edit.text().strip() or DEFAULT_CREDENTIALS_PATH
+        self.cfg["codex_executable"] = self.codex_edit.text().strip()
         self.cfg["start_at_login"] = self.startup_check.isChecked()
         return self.cfg
 
@@ -682,15 +802,32 @@ class SettingsDialog(QDialog):
 # The floating widget itself
 # --------------------------------------------------------------------------
 
+def visible_widget_position(frame, screens, primary):
+    """Keep the whole widget in a screen's work area, including negative origins."""
+    if not screens or any(area.contains(frame) for area in screens):
+        return frame.topLeft()
+
+    def overlap(area):
+        intersection = area.intersected(frame)
+        return max(0, intersection.width()) * max(0, intersection.height())
+
+    target = max(screens, key=overlap)
+    if overlap(target) == 0:
+        target = primary
+        x, y = target.x() + 60, target.y() + 60
+    else:
+        x, y = frame.x(), frame.y()
+    return QPoint(
+        max(target.left(), min(x, target.right() - frame.width() + 1)),
+        max(target.top(), min(y, target.bottom() - frame.height() + 1)),
+    )
+
+
 class UsageWidget(QWidget):
     def __init__(self):
         super().__init__()
         self.cfg = load_config()
         self._drag_pos = None
-        self._last_raw = ""
-        self._fetching = False
-        self._cooldown_until = 0.0   # monotonic time before which we skip polling
-        self._rows = []          # UsageRow widgets, reused across refreshes
 
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
@@ -701,6 +838,11 @@ class UsageWidget(QWidget):
 
         self._build_ui()
         self._build_tray()
+        app = QApplication.instance()
+        app.screenAdded.connect(self._watch_screen)
+        app.screenRemoved.connect(self.ensure_visible_position)
+        for screen in app.screens():
+            self._watch_screen(screen)
 
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.fetch_usage)
@@ -720,36 +862,14 @@ class UsageWidget(QWidget):
         self.root.setContentsMargins(16, 14, 16, 14)
         self.root.setSpacing(10)
 
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("Plan usage limits")
-        title.setStyleSheet("color: #E8E6E1; font-weight: 700; font-size: 13px;")
-        self.plan_label = QLabel("")
-        self.plan_label.setStyleSheet("color: #8A8782; font-size: 11px; font-weight: 600;")
-        self.plan_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        header.addWidget(title)
-        header.addStretch(1)
-        header.addWidget(self.plan_label)
-        self.root.addLayout(header)
-
-        # Container that holds the usage rows (rebuilt in _render_rows).
-        self.rows_box = QVBoxLayout()
-        self.rows_box.setContentsMargins(0, 0, 0, 0)
-        self.rows_box.setSpacing(12)
-        self.root.addLayout(self.rows_box)
-
-        self.status_label = QLabel("Loading…")
-        self.status_label.setStyleSheet("color: #8A8782; font-size: 10px;")
-        self.root.addWidget(self.status_label)
-
-    def _ensure_rows(self, n):
-        """Make sure exactly n UsageRow widgets exist in rows_box."""
-        while len(self._rows) < n:
-            row = UsageRow()
-            self._rows.append(row)
-            self.rows_box.addWidget(row)
-        for i, row in enumerate(self._rows):
-            row.setVisible(i < n)
+        self.claude_section = UsageSection("Claude", self)
+        self.root.addWidget(self.claude_section)
+        divider = QWidget()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet("background: rgba(255, 255, 255, 30);")
+        self.root.addWidget(divider)
+        self.codex_section = UsageSection("Codex", self)
+        self.root.addWidget(self.codex_section)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -763,7 +883,7 @@ class UsageWidget(QWidget):
     def _build_tray(self):
         icon = self._make_icon()
         self.tray = QSystemTrayIcon(icon, self)
-        self.tray.setToolTip("Claude Usage Widget")
+        self.tray.setToolTip("Claude & Codex Usage Widget")
 
         menu = QMenu()
         refresh_action = QAction("Refresh now", self)
@@ -775,6 +895,10 @@ class UsageWidget(QWidget):
         self.hide_action = QAction("Hide widget", self)
         self.hide_action.triggered.connect(self.toggle_visibility)
         menu.addAction(self.hide_action)
+
+        reset_action = QAction("Reset widget position", self)
+        reset_action.triggered.connect(self.reset_widget_position)
+        menu.addAction(reset_action)
 
         menu.addSeparator()
 
@@ -818,15 +942,59 @@ class UsageWidget(QWidget):
             self.toggle_visibility()
 
     def toggle_visibility(self):
-        if self.isVisible():
+        if self.isVisible() and not self.isMinimized():
             self.setVisible(False)
             self.refresh_timer.stop()
             self.hide_action.setText("Show widget")
         else:
-            self.setVisible(True)
-            self.hide_action.setText("Hide widget")
-            self._apply_refresh_interval()
-            self.fetch_usage()
+            self.show_widget()
+
+    def show_widget(self):
+        self.adjustSize()
+        self.ensure_visible_position()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.hide_action.setText("Hide widget")
+        self._apply_refresh_interval()
+        self.fetch_usage()
+
+    def reset_widget_position(self):
+        screen = QApplication.primaryScreen()
+        if screen:
+            self.move(screen.availableGeometry().topLeft() + QPoint(60, 60))
+        self.show_widget()
+        self._save_position()
+
+    def _watch_screen(self, screen):
+        screen.availableGeometryChanged.connect(self.ensure_visible_position)
+        QTimer.singleShot(0, self.ensure_visible_position)
+
+    def ensure_visible_position(self):
+        screens = QApplication.screens()
+        if not screens:
+            return
+        position = visible_widget_position(
+            self.frameGeometry(), [screen.availableGeometry() for screen in screens],
+            QApplication.primaryScreen().availableGeometry(),
+        )
+        if position != self.pos():
+            self.move(position)
+            self._save_position()
+
+    def _save_position(self):
+        self.cfg["pos_x"] = self.x()
+        self.cfg["pos_y"] = self.y()
+        save_config(self.cfg)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.ensure_visible_position()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Usage rows can grow after the first refresh near a screen edge.
+        QTimer.singleShot(0, self.ensure_visible_position)
 
     # ---- Dragging -----------------------------------------------------
 
@@ -840,9 +1008,7 @@ class UsageWidget(QWidget):
 
     def mouseReleaseEvent(self, event):
         self._drag_pos = None
-        self.cfg["pos_x"] = self.x()
-        self.cfg["pos_y"] = self.y()
-        save_config(self.cfg)
+        self._save_position()
 
     def contextMenuEvent(self, event):
         self.tray.contextMenu().exec(event.globalPos())
@@ -854,55 +1020,14 @@ class UsageWidget(QWidget):
         self.refresh_timer.start(secs * 1000)
 
     def fetch_usage(self):
-        if self._fetching:
-            return
-        # Respect a rate-limit cooldown: after a 429 we wait out the server's
-        # Retry-After before polling again — never poll faster to "recover".
-        remaining = self._cooldown_until - time.monotonic()
-        if remaining > 0:
-            self.status_label.setText(f"⚠ Rate limited — waiting {int(remaining) + 1}s")
-            return
-        self._fetching = True
-        self.status_label.setText("Refreshing…")
-
-        fetcher = UsageFetcher(self.cfg.get("credentials_path", DEFAULT_CREDENTIALS_PATH))
-        fetcher.finished.connect(self._on_usage_result)
-        self._fetcher_ref = fetcher  # keep alive during the thread's life
-        threading.Thread(target=fetcher.run, daemon=True).start()
-
-    def _on_usage_result(self, result):
-        self._fetching = False
-        self._last_raw = result.get("raw", "") or self._last_raw
-
-        if result["ok"]:
-            self._last_limits = result.get("limits", [])
-            self._render_rows(self._last_limits)
-            now = datetime.now().strftime("%H:%M:%S")
-            warn = result.get("error")
-            self.status_label.setText(f"⚠ {warn}" if warn else f"Updated {now}")
-        else:
-            err = result.get("error", "Unknown error")
-            self.status_label.setText(err[:70])
-            # On a rate-limit, back OFF: suppress polling until the server's
-            # Retry-After window elapses. The periodic timer keeps firing but
-            # fetch_usage() will skip while we're inside the cooldown, so we
-            # stop adding load instead of hammering. Last-known bars stay up.
-            retry_after = result.get("retry_after")
-            if retry_after:
-                self._cooldown_until = time.monotonic() + retry_after
-
-    def _render_rows(self, limits):
-        self._ensure_rows(len(limits))
-        for row_widget, row_data in zip(self._rows, limits):
-            row_widget.update_from(row_data)
-        self.adjustSize()
+        self.claude_section.fetch(UsageFetcher(
+            self.cfg.get("credentials_path", DEFAULT_CREDENTIALS_PATH),
+        ))
+        self.codex_section.fetch(CodexUsageFetcher(self.cfg.get("codex_executable", "")))
 
     def _retick(self):
-        # Refresh just the countdown text from the last-known data.
-        limits = getattr(self, "_last_limits", None)
-        if limits:
-            for row_widget, row_data in zip(self._rows, limits):
-                row_widget.reset.setText(UsageRow._reset_text(row_data.get("resets_at")))
+        self.claude_section.retick()
+        self.codex_section.retick()
 
     def show_raw(self):
         dlg = QDialog(self)
@@ -911,7 +1036,10 @@ class UsageWidget(QWidget):
         layout = QVBoxLayout(dlg)
         text = QPlainTextEdit()
         text.setReadOnly(True)
-        text.setPlainText(self._last_raw or "(no data yet — try Refresh now)")
+        text.setPlainText(
+            "Claude\n" + (self.claude_section.last_raw or "(no data yet)")
+            + "\n\nCodex\n" + (self.codex_section.last_raw or "(no data yet)")
+        )
         layout.addWidget(text)
         dlg.exec()
 
@@ -928,9 +1056,7 @@ class UsageWidget(QWidget):
             self.fetch_usage()
 
     def closeEvent(self, event):
-        self.cfg["pos_x"] = self.x()
-        self.cfg["pos_y"] = self.y()
-        save_config(self.cfg)
+        self._save_position()
         super().closeEvent(event)
 
 
