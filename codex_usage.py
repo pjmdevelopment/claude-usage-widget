@@ -19,7 +19,15 @@ from datetime import datetime, timezone
 
 
 class CodexUsageError(Exception):
-    """An actionable error safe to show in the widget."""
+    """An actionable error safe to show in the widget.
+
+    ``kind`` tells the widget how to react: "auth" and "missing" need the user
+    to act, so auto-refresh pauses; "rate_limit" backs off; anything else
+    ("error") retries on the normal schedule."""
+
+    def __init__(self, message, kind="error"):
+        super().__init__(message)
+        self.kind = kind
 
 
 def find_codex(executable=""):
@@ -28,7 +36,7 @@ def find_codex(executable=""):
         found = shutil.which(path)
         if found:
             return found
-        raise CodexUsageError("Codex executable not found — check Settings")
+        raise CodexUsageError("Codex executable not found — check Settings", "missing")
 
     found = shutil.which("codex")
     if found:
@@ -49,7 +57,7 @@ def find_codex(executable=""):
     for path in candidates:
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
-    raise CodexUsageError("Install Codex or set its executable in Settings")
+    raise CodexUsageError("Install Codex or set its executable in Settings", "missing")
 
 
 def read_codex_usage(executable="", timeout=25):
@@ -65,7 +73,7 @@ def read_codex_usage(executable="", timeout=25):
             cwd=tempfile.gettempdir(), **options,
         )
     except OSError:
-        raise CodexUsageError("Couldn't start Codex — check its executable in Settings") from None
+        raise CodexUsageError("Couldn't start Codex — check its executable in Settings", "missing") from None
 
     messages = queue.Queue()
 
@@ -110,10 +118,11 @@ def read_codex_usage(executable="", timeout=25):
                 # Do not expose arbitrary subprocess diagnostics or account data.
                 error = reply["error"]
                 detail = str(error.get("message", "") if isinstance(error, dict) else "").lower()
-                if any(term in detail for term in ("401", "unauthorized", "not logged", "not authenticated", "chatgpt", "auth")):
-                    raise CodexUsageError("Sign in with your ChatGPT account in Codex, then refresh")
+                # Rate limits first: their messages can also mention ChatGPT.
                 if any(term in detail for term in ("429", "rate limit", "too many requests")):
-                    raise CodexUsageError("Codex is rate limited — waiting for the next refresh")
+                    raise CodexUsageError("Codex is rate limited — backing off", "rate_limit")
+                if any(term in detail for term in ("401", "unauthorized", "not logged", "not authenticated", "chatgpt", "auth")):
+                    raise CodexUsageError("Sign in with your ChatGPT account in Codex, then refresh", "auth")
                 raise CodexUsageError("Couldn't read Codex limits — check your connection and Codex login")
             result = reply.get("result")
             if not isinstance(result, dict):

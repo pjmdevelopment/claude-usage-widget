@@ -76,6 +76,11 @@ Subscription limits require a ChatGPT login; an API-key-only login cannot
 provide these numbers. If a provider isn't installed or signed in, its section
 shows setup guidance and the other provider continues working.
 
+The widget never tries to sign in for you. If Codex isn't installed or isn't
+signed in, the Codex section stops auto-refreshing (so Codex isn't started every
+minute) until you click **Refresh now** or save **Settings**. If Codex reports a
+rate limit, the widget waits 5 minutes before trying again.
+
 ## Download
 
 Prebuilt standalone apps for each OS are attached to every
@@ -98,7 +103,17 @@ Prefer to run from source? See **Setup** below.
    python main.py        # or python3 main.py on macOS/Linux
    ```
 3. Drag the widget anywhere. Right-click (or use the tray icon) for the menu:
-   **Refresh now**, **Reset widget position**, **Settings**, **Show last API response**, **Quit**.
+   **Refresh now**, **Enable Claude** / **Enable Codex**, **View**, **Hide widget**,
+   **Reset widget position**, **Settings**, **Show last API response**, **Quit**.
+
+Untick **Enable Claude** or **Enable Codex** to hide that section and stop
+checking it entirely, which is useful if you only use one of them.
+
+**View → Docked to left/right edge** tucks the widget against the side of the
+screen it's on, leaving a small tab. Click the tab to slide the usage card out
+or back in, and drag the tab up or down to move it along the edge. To dock on
+another monitor, switch to **View → Floating**, drag the widget to that
+monitor, then dock again. **Reset widget position** returns to the floating view.
 
 If the tray icon is present but the widget is missing, choose **Reset widget
 position** to bring it onto your primary screen. Saved positions are also
@@ -143,6 +158,8 @@ needs the corresponding provider installed and signed in.
 - Bar colour follows the severity the API reports: blue = comfortable,
   amber = getting close, red = nearly exhausted. Codex colours use usage
   thresholds of 75% (amber) and 90% (red).
+- **Usage credits** only appear once some have been spent. At 0% the row is
+  hidden, as on Pro plans that aren't using credits.
 - Use **Show last API response...** in the menu to see the raw JSON and
   sanity-check anything.
 

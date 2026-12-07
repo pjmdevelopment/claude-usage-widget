@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -11,7 +12,8 @@ from codex_usage import CodexUsageError, parse_codex_limits, read_codex_usage
 from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QAction
 from main import (
-    QApplication, UsageFetcher, UsageSection, UsageWidget, DEFAULT_CONFIG,
+    QApplication, CodexUsageFetcher, UsageFetcher, UsageSection, UsageWidget,
+    DEFAULT_CONFIG, CODEX_RATE_LIMIT_BACKOFF, DOCK_TAB_W, PANEL_W,
     visible_widget_position,
 )
 
@@ -66,6 +68,51 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual([r["percent"] for r in rows], [12, 34])
 
 
+class CreditTests(unittest.TestCase):
+    def parse(self, credits):
+        return UsageFetcher._parse_limits({
+            "limits": [{"kind": "session", "group": "session", "percent": 10}],
+            "usage_credits": credits,
+        })
+
+    def test_unused_credits_are_hidden(self):
+        for credits in ({"used": 0, "total": 5000, "unit": "usd_cents"}, {"percent": 0}):
+            with self.subTest(credits=credits):
+                self.assertEqual([r["label"] for r in self.parse(credits)], ["Current session"])
+
+    def test_spent_credits_are_shown(self):
+        rows = self.parse({"used": 250, "total": 5000, "unit": "usd_cents"})
+        self.assertEqual(rows[-1]["label"], "Usage credits")
+        self.assertEqual(rows[-1]["pct_text"], "$2.50 of $50.00")
+
+
+class CodexFetcherTests(unittest.TestCase):
+    def run_fetcher(self, error):
+        fetcher = CodexUsageFetcher()
+        results = []
+        fetcher.finished.connect(results.append)
+        with patch("main.read_codex_usage", side_effect=error):
+            fetcher.run()
+        return results[0]
+
+    def test_sign_in_and_missing_codex_pause_auto_refresh(self):
+        for kind in ("auth", "missing"):
+            with self.subTest(kind=kind):
+                result = self.run_fetcher(CodexUsageError("x", kind))
+                self.assertTrue(result["paused"])
+                self.assertIsNone(result["retry_after"])
+
+    def test_rate_limit_backs_off(self):
+        result = self.run_fetcher(CodexUsageError("x", "rate_limit"))
+        self.assertFalse(result["paused"])
+        self.assertEqual(result["retry_after"], CODEX_RATE_LIMIT_BACKOFF)
+
+    def test_other_errors_keep_retrying(self):
+        result = self.run_fetcher(CodexUsageError("timed out"))
+        self.assertFalse(result["paused"])
+        self.assertIsNone(result["retry_after"])
+
+
 class CaptureInput(io.StringIO):
     def close(self):
         self.sent = self.getvalue()
@@ -113,6 +160,13 @@ class ProtocolTests(unittest.TestCase):
             self.run_reader(process)
         self.assertNotIn("private", str(error.exception))
         self.assertTrue(process.stopped)
+
+    def test_rate_limit_is_not_mistaken_for_auth(self):
+        process = FakeProcess([{"id": 1, "result": {}},
+                               {"id": 2, "error": {"message": "ChatGPT rate limit reached"}}])
+        with self.assertRaises(CodexUsageError) as error:
+            self.run_reader(process)
+        self.assertEqual(error.exception.kind, "rate_limit")
 
     def test_early_exit(self):
         process = FakeProcess([])
@@ -246,6 +300,72 @@ class WidgetTests(unittest.TestCase):
         self.app.processEvents()
         section.deleteLater()
         self.app.processEvents()
+
+    def test_paused_section_skips_timed_refresh_until_manual(self):
+        section = UsageSection("Codex")
+        section.on_result({"ok": False, "error": "Sign in", "paused": True})
+        self.assertIn("Paused", section.status_label.text())
+        fetcher = unittest.mock.MagicMock()
+        with patch("main.threading.Thread") as thread:
+            section.fetch(fetcher)
+            thread.assert_not_called()
+            section.fetch(fetcher, manual=True)
+            thread.assert_called_once()
+        self.assertFalse(section.paused)
+        self.app.processEvents()
+        section.deleteLater()
+        self.app.processEvents()
+
+    def make_widget(self, **cfg):
+        config = dict(DEFAULT_CONFIG, **cfg)
+        with patch("main.load_config", return_value=config),              patch.object(UsageWidget, "_build_tray"),              patch.object(UsageWidget, "fetch_usage"):
+            widget = UsageWidget()
+        widget.hide_action = QAction("Hide widget", widget)
+        self.addCleanup(self.dispose, widget)
+        return widget, config
+
+    def dispose(self, widget):
+        widget.refresh_timer.stop()
+        widget.tick_timer.stop()
+        widget.hide()
+        widget.deleteLater()
+        self.app.processEvents()
+
+    def test_disabled_service_is_hidden_and_not_fetched(self):
+        widget, _ = self.make_widget(codex_enabled=False)
+        widget.show()
+        self.app.processEvents()
+        self.assertTrue(widget.codex_section.isHidden())
+        self.assertTrue(widget.divider.isHidden())
+        with patch.object(widget.claude_section, "fetch") as claude,              patch.object(widget.codex_section, "fetch") as codex:
+            widget.fetch_usage()
+        claude.assert_called_once()
+        codex.assert_not_called()
+        widget.set_service_enabled("claude", False)
+        self.app.processEvents()
+        self.assertFalse(widget.empty_label.isHidden())
+
+    def test_dock_tucks_to_edge_and_slides_out(self):
+        widget, config = self.make_widget(pos_x=200, pos_y=150)
+        widget.show()
+        self.app.processEvents()
+        area = self.app.primaryScreen().availableGeometry()
+        widget.set_view_mode("dock_right")
+        self.assertEqual(config["dock_y"], 150)
+        self.assertEqual(widget.width(), DOCK_TAB_W)
+        self.assertEqual(widget.geometry().right(), area.right())
+        widget._set_reveal(1.0)
+        self.assertEqual(widget.width(), DOCK_TAB_W + PANEL_W)
+        self.assertEqual(widget.geometry().right(), area.right())
+        self.assertEqual(widget.panel.geometry().right(), widget.width() - 1)
+        # The floating position is kept for when the dock is turned off.
+        widget._save_position()
+        self.assertEqual((config["pos_x"], config["pos_y"]), (200, 150))
+        widget.set_view_mode("dock_left")
+        self.assertEqual(widget.x(), area.left())
+        widget.set_view_mode("floating")
+        self.assertEqual(widget.pos(), QPoint(200, 150))
+        self.assertEqual(widget.width(), PANEL_W)
 
 
 if __name__ == "__main__":

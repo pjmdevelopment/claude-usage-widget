@@ -13,7 +13,12 @@ shows your live claude.ai / Claude Code subscription usage — the same
 
 Codex subscription limits appear below Claude, using the local Codex app
 server's account/rateLimits/read method and its existing ChatGPT login.
-See codex_usage.py. Each provider refreshes independently.
+See codex_usage.py. Each provider refreshes independently and can be turned
+off from the menu. If Codex isn't installed or signed in, its refreshes pause
+until you click Refresh now.
+
+The widget floats anywhere, or docks to the left/right screen edge as a small
+tab that slides the card out when clicked (View in the menu).
 
 The data comes from the authenticated OAuth usage endpoint that Claude Code
 itself uses:
@@ -46,8 +51,10 @@ from datetime import datetime, timezone
 
 import requests
 from codex_usage import CodexUsageError, read_codex_usage, parse_codex_limits
-from PySide6.QtCore import Qt, QTimer, Signal, QObject, QPoint
-from PySide6.QtGui import QPainter, QColor, QFont, QAction, QIcon, QPixmap
+from PySide6.QtCore import (
+    Qt, QTimer, Signal, QObject, QPoint, QRectF, QVariantAnimation, QEasingCurve,
+)
+from PySide6.QtGui import QPainter, QColor, QFont, QAction, QActionGroup, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QVBoxLayout, QHBoxLayout, QMenu,
     QSystemTrayIcon, QDialog, QFormLayout, QLineEdit, QSpinBox,
@@ -81,6 +88,17 @@ SEVERITY_COLORS = {
 }
 DEFAULT_BAR_COLOR = QColor(74, 158, 255)
 
+# Width of the usage card, and the docked view's edge tab.
+PANEL_W = 280
+DOCK_TAB_W = 18
+DOCK_TAB_H = 84
+DOCK_TAB_Y = 12          # tab offset from the top of the card
+DOCK_ANIM_MS = 200
+VIEW_MODES = ("floating", "dock_left", "dock_right")
+
+# How long Codex waits after it reports a rate limit, in seconds.
+CODEX_RATE_LIMIT_BACKOFF = 300
+
 
 # --------------------------------------------------------------------------
 # Config storage
@@ -110,6 +128,10 @@ DEFAULT_CONFIG = {
     "credentials_path": DEFAULT_CREDENTIALS_PATH,
     "codex_executable": "",
     "start_at_login": False,
+    "claude_enabled": True,
+    "codex_enabled": True,
+    "view_mode": "floating",   # or "dock_left" / "dock_right"
+    "dock_y": None,            # top of the docked card; None = near the top
 }
 
 
@@ -499,6 +521,10 @@ class UsageFetcher(QObject):
         if percent is None:
             return None
         percent = max(0.0, min(100.0, percent))
+        if percent <= 0:
+            # Nothing spent: credits aren't in use on this plan, so hide the
+            # row rather than show an empty bar (the Claude app does the same).
+            return None
 
         severity = node.get("severity")
         if severity not in SEVERITY_COLORS:
@@ -548,7 +574,8 @@ class CodexUsageFetcher(QObject):
         self.executable = executable
 
     def run(self):
-        result = {"ok": False, "error": "", "limits": [], "plan": "", "raw": ""}
+        result = {"ok": False, "error": "", "limits": [], "plan": "", "raw": "",
+                  "retry_after": None, "paused": False}
         try:
             data = read_codex_usage(self.executable)
             result["raw"] = json.dumps(data, indent=2)[:8000]
@@ -558,6 +585,11 @@ class CodexUsageFetcher(QObject):
                 result["error"] = "No subscription limits reported — use a ChatGPT login in Codex"
         except CodexUsageError as error:
             result["error"] = str(error)
+            # Not installed / not signed in won't fix itself, so stop starting
+            # Codex every refresh until the user clicks Refresh now.
+            result["paused"] = error.kind in ("auth", "missing")
+            if error.kind == "rate_limit":
+                result["retry_after"] = CODEX_RATE_LIMIT_BACKOFF
         except Exception:
             result["error"] = "Couldn't read Codex usage — update Codex and retry"
         self.finished.emit(result)
@@ -671,6 +703,9 @@ class UsageSection(QWidget):
         super().__init__(parent)
         self.fetching = False
         self.cooldown_until = 0.0
+        # Set when the provider needs the user to act (sign in, install).
+        # Timed refreshes skip a paused section; a manual refresh resumes it.
+        self.paused = False
         self.last_raw = ""
         self.last_limits = []
         self.rows = []
@@ -697,9 +732,12 @@ class UsageSection(QWidget):
         self.status_label.setStyleSheet("color: #8A8782; font-size: 10px;")
         layout.addWidget(self.status_label)
 
-    def fetch(self, fetcher):
+    def fetch(self, fetcher, manual=False):
         if self.fetching:
             return
+        if self.paused and not manual:
+            return
+        self.paused = False
         remaining = self.cooldown_until - time.monotonic()
         if remaining > 0:
             self.status_label.setText(f"Rate limited — waiting {int(remaining) + 1}s")
@@ -731,11 +769,21 @@ class UsageSection(QWidget):
             error = result.get("error", "Unknown error")
             if self.last_updated:
                 error += f"\nShowing data from {self.last_updated}"
+            if result.get("paused"):
+                self.paused = True
+                error += "\nPaused until you click Refresh now"
             self.status_label.setText(error)
             if result.get("retry_after"):
                 self.cooldown_until = time.monotonic() + result["retry_after"]
         # Let Qt process visibility/word-wrap changes before shrinking/growing.
-        QTimer.singleShot(0, self.window().adjustSize)
+        QTimer.singleShot(0, self._relayout_window)
+
+    def _relayout_window(self):
+        window = self.window()
+        if hasattr(window, "relayout"):
+            window.relayout()
+        else:
+            window.adjustSize()
 
     def retick(self):
         for widget, row in zip(self.rows, self.last_limits):
@@ -823,21 +871,113 @@ def visible_widget_position(frame, screens, primary):
     )
 
 
+class Panel(QWidget):
+    """The rounded dark card that holds the provider sections."""
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setBrush(QColor(24, 24, 24, 230))
+        painter.setPen(QColor(255, 255, 255, 30))
+        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 14, 14)
+
+
+class DockTab(QWidget):
+    """The handle left on the screen edge in the docked view.
+
+    Click it to slide the card out or back in; drag it up or down to move it
+    along the edge."""
+
+    clicked = Signal()
+    dragged = Signal(int)   # vertical movement in pixels
+    released = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.side = "right"
+        self.expanded = False
+        self.setFixedSize(DOCK_TAB_W, DOCK_TAB_H)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Click to show or hide usage · drag to move")
+        self._press_y = None
+        self._last_y = None
+        self._dragging = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._press_y = self._last_y = event.globalPosition().toPoint().y()
+            self._dragging = False
+
+    def mouseMoveEvent(self, event):
+        if self._press_y is None:
+            return
+        y = event.globalPosition().toPoint().y()
+        if not self._dragging and abs(y - self._press_y) >= QApplication.startDragDistance():
+            self._dragging = True
+        if self._dragging:
+            self.dragged.emit(y - self._last_y)
+            self._last_y = y
+
+    def mouseReleaseEvent(self, event):
+        if self._press_y is None:
+            return
+        was_drag = self._dragging
+        self._press_y = None
+        self._dragging = False
+        if was_drag:
+            self.released.emit()
+        else:
+            self.clicked.emit()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        radius = 8
+        # Round only the corners facing away from the screen edge: extend the
+        # shape past the edge side so those corners are clipped off.
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        r = r.adjusted(0, 0, radius, 0) if self.side == "right" else r.adjusted(-radius, 0, 0, 0)
+        p.setBrush(QColor(24, 24, 24, 230))
+        p.setPen(QColor(255, 255, 255, 40))
+        p.drawRoundedRect(r, radius, radius)
+        # The arrow points the way the card will move on click.
+        points_left = (self.side == "right") != self.expanded
+        p.setPen(QColor(201, 198, 192))
+        f = QFont()
+        f.setBold(True)
+        f.setPointSize(11)
+        p.setFont(f)
+        p.drawText(self.rect(), Qt.AlignCenter, "‹" if points_left else "›")
+        p.end()
+
+
 class UsageWidget(QWidget):
     def __init__(self):
         super().__init__()
         self.cfg = load_config()
+        if self.cfg.get("view_mode") not in VIEW_MODES:
+            self.cfg["view_mode"] = "floating"
         self._drag_pos = None
+        # Docked view: how far the card is slid out (0 = tucked away, 1 = out).
+        self._reveal = 0.0
+        self._reveal_target = 0.0
+        self._dock_top = 0
 
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedWidth(280)
         self.move(self.cfg.get("pos_x", 60), self.cfg.get("pos_y", 60))
+
+        self._dock_anim = QVariantAnimation(self)
+        self._dock_anim.setDuration(DOCK_ANIM_MS)
+        self._dock_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._dock_anim.valueChanged.connect(self._set_reveal)
 
         self._build_ui()
         self._build_tray()
+        self._apply_service_visibility()
+        self._apply_view_mode()
         app = QApplication.instance()
         app.screenAdded.connect(self._watch_screen)
         app.screenRemoved.connect(self.ensure_visible_position)
@@ -858,25 +998,158 @@ class UsageWidget(QWidget):
     # ---- UI -------------------------------------------------------------
 
     def _build_ui(self):
-        self.root = QVBoxLayout(self)
+        self.panel = Panel(self)
+        self.panel.setFixedWidth(PANEL_W)
+        self.root = QVBoxLayout(self.panel)
         self.root.setContentsMargins(16, 14, 16, 14)
         self.root.setSpacing(10)
 
-        self.claude_section = UsageSection("Claude", self)
+        self.claude_section = UsageSection("Claude", self.panel)
         self.root.addWidget(self.claude_section)
-        divider = QWidget()
-        divider.setFixedHeight(1)
-        divider.setStyleSheet("background: rgba(255, 255, 255, 30);")
-        self.root.addWidget(divider)
-        self.codex_section = UsageSection("Codex", self)
+        self.divider = QWidget()
+        self.divider.setFixedHeight(1)
+        self.divider.setStyleSheet("background: rgba(255, 255, 255, 30);")
+        self.root.addWidget(self.divider)
+        self.codex_section = UsageSection("Codex", self.panel)
         self.root.addWidget(self.codex_section)
+        self.empty_label = QLabel("No services enabled.\nRight-click to turn Claude or Codex on.")
+        self.empty_label.setStyleSheet("color: #8A8782; font-size: 11px;")
+        self.root.addWidget(self.empty_label)
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setBrush(QColor(24, 24, 24, 230))
-        painter.setPen(QColor(255, 255, 255, 30))
-        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 14, 14)
+        self.tab = DockTab(self)
+        self.tab.clicked.connect(self.toggle_dock)
+        self.tab.dragged.connect(self._drag_dock)
+        self.tab.released.connect(lambda: save_config(self.cfg))
+
+    def _panel_height(self):
+        layout = self.panel.layout()
+        layout.activate()
+        if self.panel.hasHeightForWidth():
+            return self.panel.heightForWidth(PANEL_W)
+        return self.panel.sizeHint().height()
+
+    def relayout(self):
+        """Size the window to the card's content for the current view."""
+        self.panel.resize(PANEL_W, self._panel_height())
+        if self._docked():
+            self._apply_dock_geometry()
+        else:
+            self.panel.move(0, 0)
+            self.resize(self.panel.size())
+
+    # ---- Services ---------------------------------------------------------
+
+    def _apply_service_visibility(self):
+        claude = bool(self.cfg.get("claude_enabled", True))
+        codex = bool(self.cfg.get("codex_enabled", True))
+        self.claude_section.setVisible(claude)
+        self.codex_section.setVisible(codex)
+        self.divider.setVisible(claude and codex)
+        self.empty_label.setVisible(not (claude or codex))
+        self._update_menu_state()
+        QTimer.singleShot(0, self.relayout)
+
+    def set_service_enabled(self, name, enabled):
+        self.cfg[f"{name}_enabled"] = bool(enabled)
+        save_config(self.cfg)
+        self._apply_service_visibility()
+        if enabled:
+            self._fetch_service(name, manual=True)
+
+    # ---- View mode: floating card or docked to a screen edge -------------
+
+    def _docked(self):
+        return self.cfg.get("view_mode") in ("dock_left", "dock_right")
+
+    def set_view_mode(self, mode):
+        if mode not in VIEW_MODES:
+            return
+        was_docked = self._docked()
+        if not was_docked:
+            self._save_position()   # remember where the floating card was
+        self.cfg["view_mode"] = mode
+        if self._docked() and not was_docked:
+            self.cfg["dock_y"] = self.y()   # dock level with the card
+        save_config(self.cfg)
+        self._apply_view_mode()
+
+    def _apply_view_mode(self):
+        self._dock_anim.stop()
+        docked = self._docked()
+        self.tab.setVisible(docked)
+        if docked:
+            self.tab.side = "left" if self.cfg["view_mode"] == "dock_left" else "right"
+            self._reveal = self._reveal_target = 0.0
+            self.tab.expanded = False
+            self.tab.update()
+        else:
+            self.move(self.cfg.get("pos_x", 60), self.cfg.get("pos_y", 60))
+        self._update_menu_state()
+        self.relayout()
+        if not docked:
+            self.ensure_visible_position()
+
+    def _dock_area(self):
+        """The work area of the screen the floating card was on."""
+        anchor = QPoint(int(self.cfg.get("pos_x", 60)) + PANEL_W // 2,
+                        int(self.cfg.get("pos_y", 60)) + 20)
+        screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
+        return screen.availableGeometry()
+
+    def _apply_dock_geometry(self):
+        area = self._dock_area()
+        height = max(self.panel.height(), DOCK_TAB_H)
+        top = self.cfg.get("dock_y")
+        if not isinstance(top, int):
+            top = area.top() + 60
+        top = max(area.top(), min(top, area.bottom() - height + 1))
+        self._dock_top = top
+        tab_y = max(0, min(DOCK_TAB_Y, height - DOCK_TAB_H))
+        shown = round(PANEL_W * self._reveal)
+        right = self.cfg.get("view_mode") == "dock_right"
+
+        if shown == 0:
+            # Tucked away: the window is just the tab, so nothing invisible
+            # sits on the screen edge catching clicks.
+            self.tab.move(0, 0)
+            x = area.right() + 1 - DOCK_TAB_W if right else area.left()
+            self.setGeometry(x, top + tab_y, DOCK_TAB_W, DOCK_TAB_H)
+            return
+
+        # The window grows from the edge while the card stays pinned to its
+        # inner side, so the card slides in rather than being uncovered.
+        width = DOCK_TAB_W + shown
+        if right:
+            x = area.right() + 1 - width
+            self.tab.move(0, tab_y)
+            self.panel.move(DOCK_TAB_W, 0)
+        else:
+            x = area.left()
+            self.tab.move(width - DOCK_TAB_W, tab_y)
+            self.panel.move(width - DOCK_TAB_W - PANEL_W, 0)
+        self.setGeometry(x, top, width, height)
+
+    def toggle_dock(self):
+        if not self._docked():
+            return
+        self._reveal_target = 0.0 if self._reveal_target > 0.5 else 1.0
+        self.tab.expanded = self._reveal_target > 0.5
+        self.tab.update()
+        self._dock_anim.stop()
+        self._dock_anim.setStartValue(float(self._reveal))
+        self._dock_anim.setEndValue(float(self._reveal_target))
+        self._dock_anim.start()
+        if self._reveal_target:
+            self.raise_()
+
+    def _set_reveal(self, value):
+        self._reveal = float(value)
+        self._apply_dock_geometry()
+
+    def _drag_dock(self, dy):
+        self.cfg["dock_y"] = self._dock_top + dy
+        self._apply_dock_geometry()
+        self.cfg["dock_y"] = self._dock_top   # keep the clamped value
 
     # ---- Tray -------------------------------------------------------------
 
@@ -887,10 +1160,34 @@ class UsageWidget(QWidget):
 
         menu = QMenu()
         refresh_action = QAction("Refresh now", self)
-        refresh_action.triggered.connect(self.fetch_usage)
+        refresh_action.triggered.connect(lambda: self.fetch_usage(manual=True))
         menu.addAction(refresh_action)
 
         menu.addSeparator()
+
+        self.service_actions = {}
+        for name, label in (("claude", "Enable Claude"), ("codex", "Enable Codex")):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.toggled.connect(
+                lambda checked, n=name: self.set_service_enabled(n, checked))
+            menu.addAction(action)
+            self.service_actions[name] = action
+
+        menu.addSeparator()
+
+        view_menu = menu.addMenu("View")
+        view_group = QActionGroup(self)
+        self.view_actions = {}
+        for mode, label in (("floating", "Floating"),
+                            ("dock_left", "Docked to left edge"),
+                            ("dock_right", "Docked to right edge")):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.triggered.connect(lambda _checked, m=mode: self.set_view_mode(m))
+            view_group.addAction(action)
+            view_menu.addAction(action)
+            self.view_actions[mode] = action
 
         self.hide_action = QAction("Hide widget", self)
         self.hide_action.triggered.connect(self.toggle_visibility)
@@ -919,6 +1216,16 @@ class UsageWidget(QWidget):
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_activated)
         self.tray.show()
+
+    def _update_menu_state(self):
+        """Sync the menu's check marks with the config."""
+        for name, action in getattr(self, "service_actions", {}).items():
+            action.blockSignals(True)
+            action.setChecked(bool(self.cfg.get(f"{name}_enabled", True)))
+            action.blockSignals(False)
+        action = getattr(self, "view_actions", {}).get(self.cfg.get("view_mode"))
+        if action:
+            action.setChecked(True)
 
     def _make_icon(self):
         pix = QPixmap(32, 32)
@@ -950,7 +1257,7 @@ class UsageWidget(QWidget):
             self.show_widget()
 
     def show_widget(self):
-        self.adjustSize()
+        self.relayout()
         self.ensure_visible_position()
         self.showNormal()
         self.raise_()
@@ -960,6 +1267,9 @@ class UsageWidget(QWidget):
         self.fetch_usage()
 
     def reset_widget_position(self):
+        if self._docked():
+            self.cfg["view_mode"] = "floating"
+            self._apply_view_mode()
         screen = QApplication.primaryScreen()
         if screen:
             self.move(screen.availableGeometry().topLeft() + QPoint(60, 60))
@@ -971,6 +1281,9 @@ class UsageWidget(QWidget):
         QTimer.singleShot(0, self.ensure_visible_position)
 
     def ensure_visible_position(self):
+        if self._docked():
+            self._apply_dock_geometry()
+            return
         screens = QApplication.screens()
         if not screens:
             return
@@ -983,8 +1296,11 @@ class UsageWidget(QWidget):
             self._save_position()
 
     def _save_position(self):
-        self.cfg["pos_x"] = self.x()
-        self.cfg["pos_y"] = self.y()
+        # pos_x/pos_y is the floating card's position: the docked window's
+        # position is derived, so it must not overwrite it.
+        if not self._docked():
+            self.cfg["pos_x"] = self.x()
+            self.cfg["pos_y"] = self.y()
         save_config(self.cfg)
 
     def showEvent(self, event):
@@ -994,12 +1310,13 @@ class UsageWidget(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         # Usage rows can grow after the first refresh near a screen edge.
-        QTimer.singleShot(0, self.ensure_visible_position)
+        if not self._docked():
+            QTimer.singleShot(0, self.ensure_visible_position)
 
     # ---- Dragging -----------------------------------------------------
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and not self._docked():
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, event):
@@ -1007,8 +1324,9 @@ class UsageWidget(QWidget):
             self.move(event.globalPosition().toPoint() - self._drag_pos)
 
     def mouseReleaseEvent(self, event):
-        self._drag_pos = None
-        self._save_position()
+        if self._drag_pos is not None:
+            self._drag_pos = None
+            self._save_position()
 
     def contextMenuEvent(self, event):
         self.tray.contextMenu().exec(event.globalPos())
@@ -1019,11 +1337,21 @@ class UsageWidget(QWidget):
         secs = max(15, int(self.cfg.get("refresh_seconds", 60)))
         self.refresh_timer.start(secs * 1000)
 
-    def fetch_usage(self):
-        self.claude_section.fetch(UsageFetcher(
-            self.cfg.get("credentials_path", DEFAULT_CREDENTIALS_PATH),
-        ))
-        self.codex_section.fetch(CodexUsageFetcher(self.cfg.get("codex_executable", "")))
+    def fetch_usage(self, manual=False):
+        """Refresh every enabled service. ``manual`` (Refresh now, saving
+        Settings) also resumes a service paused for sign-in or setup."""
+        for name in ("claude", "codex"):
+            if self.cfg.get(f"{name}_enabled", True):
+                self._fetch_service(name, manual)
+
+    def _fetch_service(self, name, manual=False):
+        if name == "claude":
+            self.claude_section.fetch(UsageFetcher(
+                self.cfg.get("credentials_path", DEFAULT_CREDENTIALS_PATH),
+            ), manual)
+        else:
+            self.codex_section.fetch(
+                CodexUsageFetcher(self.cfg.get("codex_executable", "")), manual)
 
     def _retick(self):
         self.claude_section.retick()
@@ -1053,7 +1381,7 @@ class UsageWidget(QWidget):
             save_config(self.cfg)
             set_start_at_login(self.cfg.get("start_at_login", False))
             self._apply_refresh_interval()
-            self.fetch_usage()
+            self.fetch_usage(manual=True)
 
     def closeEvent(self, event):
         self._save_position()
